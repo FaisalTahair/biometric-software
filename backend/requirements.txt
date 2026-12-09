@@ -1,0 +1,15 @@
+# Off-Device LAN Web Console — backend runtime dependencies.
+# Python 3.12+ (verified on CPython 3.14, Windows x64).
+fastapi>=0.115,<1.0
+uvicorn>=0.32,<1.0
+SQLAlchemy>=2.0.36,<2.1
+alembic>=1.14,<2.0
+pydantic>=2.10,<3.0
+pydantic-settings>=2.6,<3.0
+python-dotenv>=1.0,<2.0
+tzdata>=2024.2
+
+# Optional PostgreSQL driver, enabled with: pip install "psycopg[binary]"
+# psycopg[binary]>=3.2,<4.0
+
+# Developer / verification only: pip install -r requirements-dev.txt

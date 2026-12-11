@@ -6,6 +6,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import AuthContext, get_db, require_permission
@@ -19,7 +20,7 @@ from app.core.enums import (
     SyncTarget,
     UnmappedResolutionAction,
 )
-from app.core.exceptions import ConflictError, NotFoundError, ValidationError
+from app.core.exceptions import AppValidationError, ConflictError, NotFoundError
 from app.core.security import utcnow
 from app.db.models import AttendanceLog, BiometricDevice, Employee, ErpSyncJob
 from app.schemas.attendance import AttendanceQuery, FlagPunchRequest, MapPunchRequest
@@ -43,7 +44,7 @@ def _enum_filter(value: str | None, enum_cls: Any, label: str) -> Any:
     try:
         return enum_cls(cleaned)
     except ValueError as exc:
-        raise ValidationError(f"Invalid {label}: {value!r}") from exc
+        raise AppValidationError(f"Invalid {label}: {value!r}") from exc
 
 
 def _clean_terminal(value: str | None) -> str | None:
@@ -79,7 +80,7 @@ def list_punches(
     _: AuthContext = Depends(require_permission("attendance:view")),
 ) -> dict[str, Any]:
     if params.from_date and params.to_date and params.from_date > params.to_date:
-        raise ValidationError("fromDate must be on or before toDate.")
+        raise AppValidationError("fromDate must be on or before toDate.")
 
     shift = _enum_filter(params.shift, ShiftCode, "shift")
     mode = _enum_filter(params.mode, BiometricMode, "mode")
@@ -271,7 +272,13 @@ def map_punch(
             )
         )
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError(
+            "Punch was already mapped by another operator; refresh and retry."
+        ) from exc
     response = serialize_punch(log)
     response["message"] = (
         f"{log.punch_id} mapped to {employee.code} and queued for ERP sync."

@@ -28,7 +28,11 @@ def run_migrations() -> None:
     """Bring the configured database to the latest Alembic revision."""
 
     settings.ensure_directories()
-    command.upgrade(_alembic_config(), "head")
+    try:
+        command.upgrade(_alembic_config(), "head")
+    finally:
+        # drop pooled connections so seeding starts from a clean, unlocked database
+        engine.dispose()
 
 
 def schema_version() -> str | None:

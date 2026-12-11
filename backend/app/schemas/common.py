@@ -7,7 +7,28 @@ the same endpoint safely.
 
 from __future__ import annotations
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from typing import Annotated
+
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+)
+
+# Strict-ish required text: coerced to str, trimmed, and rejected when blank.
+TrimmedStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+def stripped(value: str) -> str:
+    """Trim and reject blank text; reusable inside ``field_validator`` bodies."""
+
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Value must not be blank.")
+    return cleaned
 
 
 class ApiModel(BaseModel):
@@ -27,7 +48,7 @@ class PageQuery(ApiModel):
 
 
 def _clean_reason(value: str) -> str:
-    cleaned = value.strip()
+    cleaned = stripped(value)
     if len(cleaned) < 10:
         raise ValueError("Audit reason must be at least 10 characters.")
     if len(cleaned) > 500:

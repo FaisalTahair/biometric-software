@@ -8,18 +8,32 @@ from typing import Any
 from pydantic import AliasChoices, Field, field_validator
 
 from app.core.enums import EmployeeStatus, EnrollmentMode, ShiftCode, TemplateKind
-from app.schemas.common import ApiModel, PageQuery, ReasonRequired
+from app.schemas.common import ApiModel, PageQuery, ReasonRequired, stripped
 
 
 class EmployeeQuery(PageQuery):
     query: str = Field(
         default="",
+        max_length=120,
         validation_alias=AliasChoices("search", "query", "q"),
     )
-    department: str | None = None
-    shift: str | None = None
-    status: str | None = None
-    sync: str | None = None
+    department: str | None = Field(default=None, max_length=120)
+    shift: str | None = Field(default=None, max_length=20)
+    status: str | None = Field(default=None, max_length=20)
+    sync: str | None = Field(default=None, max_length=30)
+
+    @field_validator("query")
+    @classmethod
+    def _strip_query(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("department", "shift", "status", "sync")
+    @classmethod
+    def _strip_filters(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
 
 class EmployeeCreate(ApiModel):
@@ -44,6 +58,16 @@ class EmployeeCreate(ApiModel):
         max_length=500,
         validation_alias=AliasChoices("audit_reason", "auditReason", "reason"),
     )
+
+    @field_validator("code", "name", "department")
+    @classmethod
+    def _required_text(cls, value: str) -> str:
+        return stripped(value)
+
+    @field_validator("designation", "email", "phone")
+    @classmethod
+    def _optional_text(cls, value: str) -> str:
+        return value.strip()
 
     @field_validator("audit_reason")
     @classmethod
@@ -72,6 +96,16 @@ class EmployeeUpdate(ApiModel):
         validation_alias=AliasChoices("audit_reason", "auditReason", "reason"),
     )
 
+    @field_validator("name", "department")
+    @classmethod
+    def _required_text(cls, value: str | None) -> str | None:
+        return stripped(value) if value is not None else None
+
+    @field_validator("designation", "email", "phone")
+    @classmethod
+    def _optional_text(cls, value: str | None) -> str | None:
+        return value.strip() if value is not None else None
+
     @field_validator("audit_reason")
     @classmethod
     def _strip_reason(cls, value: str | None) -> str | None:
@@ -88,8 +122,18 @@ class EmployeeUpdate(ApiModel):
 class TemplatePushRequest(ReasonRequired):
     modalities: list[TemplateKind] = Field(default_factory=list, min_length=1)
     requested_by: str | None = Field(
-        default=None, validation_alias=AliasChoices("requestedBy", "requested_by")
+        default=None,
+        max_length=160,
+        validation_alias=AliasChoices("requestedBy", "requested_by"),
     )
+
+    @field_validator("requested_by")
+    @classmethod
+    def _strip_requested_by(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
     @field_validator("modalities")
     @classmethod

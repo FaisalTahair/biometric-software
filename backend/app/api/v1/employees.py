@@ -6,6 +6,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import and_, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.deps import AuthContext, get_db, require_permission
@@ -17,7 +18,7 @@ from app.core.enums import (
     TemplateKind,
     TemplateStatus,
 )
-from app.core.exceptions import ConflictError, NotFoundError, ValidationError
+from app.core.exceptions import AppValidationError, ConflictError, NotFoundError
 from app.core.security import utcnow
 from app.db.models import (
     BiometricDevice,
@@ -51,7 +52,7 @@ def _enum_filter(value: str | None, enum_cls: Any, label: str) -> Any:
     try:
         return enum_cls(cleaned)
     except ValueError as exc:
-        raise ValidationError(f"Invalid {label}: {value!r}") from exc
+        raise AppValidationError(f"Invalid {label}: {value!r}") from exc
 
 
 def _clean(value: str | None) -> str | None:
@@ -285,21 +286,27 @@ def create_employee(
 
     now = as_utc(utcnow())
     employee = Employee(
-        code=payload.code.strip(),
-        name=payload.name.strip(),
-        department=payload.department.strip(),
-        designation=payload.designation.strip(),
+        code=payload.code,
+        name=payload.name,
+        department=payload.department,
+        designation=payload.designation,
         shift=payload.shift,
         status=payload.status,
-        email=payload.email.strip(),
-        phone=payload.phone.strip(),
+        email=payload.email,
+        phone=payload.phone,
         joined_on=payload.joined_on,
         biometric_mode=payload.biometric_mode,
         last_updated_at=now,
         audit_ref="",
     )
     db.add(employee)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError(
+            f"Employee code {payload.code!r} conflicts with an existing record."
+        ) from exc
 
     for kind in (TemplateKind.FACE, TemplateKind.FINGERPRINT):
         db.add(

@@ -16,6 +16,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
@@ -38,7 +39,12 @@ from app.core.enums import (
     TokenStatus,
     WebhookStatus,
 )
-from app.core.exceptions import NotFoundError, ValidationError
+from app.core.exceptions import (
+    AppValidationError,
+    ConflictError,
+    NotFoundError,
+    ServiceUnavailableError,
+)
 from app.core.paths import safe_artifact_path
 from app.core.security import generate_token, hash_token, utcnow
 from app.db.models import ApiToken, ErpSyncJob, ExportJob, WebhookEndpoint
@@ -152,8 +158,20 @@ def _parse_datetime(value: str | None) -> datetime | None:
     try:
         parsed = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
     except ValueError as exc:
-        raise ValidationError(f"Invalid datetime: {value!r}") from exc
+        raise AppValidationError(f"Invalid datetime: {value!r}") from exc
     return as_utc(parsed)
+
+
+def _enum_filter(value: str | None, enum_cls: Any, label: str) -> Any:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned or cleaned.lower() == "all":
+        return None
+    try:
+        return enum_cls(cleaned)
+    except ValueError as exc:
+        raise AppValidationError(f"Invalid {label}: {value!r}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -191,27 +209,24 @@ def generate_export(
             time_zone=payload.time_zone,
             from_date=payload.from_date,
             to_date=payload.to_date,
-            shift=None if not payload.shift or payload.shift == "all" else payload.shift,
-            department=(
-                None
-                if not payload.department or payload.department == "all"
-                else payload.department
-            ),
-            terminal_id=(
-                None
-                if not payload.terminal_id or payload.terminal_id == "all"
-                else payload.terminal_id
-            ),
+            shift=payload.shift,
+            department=payload.department,
+            terminal_id=payload.terminal_id,
             column_mapping_id=payload.column_mapping_id,
             now=now,
         )
     except ValueError as exc:  # unknown preset etc.
-        raise ValidationError(str(exc)) from exc
+        raise AppValidationError(str(exc)) from exc
 
     artifact_id = _next_export_id(db, now)
     file_name = f"{artifact_id}_{built.file_name}"
     target = safe_artifact_path(_artifacts_dir(), file_name)
-    target.write_bytes(built.content)
+    try:
+        target.write_bytes(built.content)
+    except OSError as exc:
+        raise ServiceUnavailableError(
+            "Export storage is unavailable right now; try again shortly."
+        ) from exc
 
     mapping = resolve_mapping(payload.column_mapping_id)
     job = ExportJob(
@@ -256,7 +271,13 @@ def generate_export(
     )
     job.audit_ref = entry.audit_ref
     db.add(job)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError(
+            f"Export artifact {artifact_id} already exists; retry."
+        ) from exc
     db.refresh(job)
 
     return {
@@ -277,6 +298,8 @@ def list_artifacts(
 ) -> dict[str, Any]:
     stmt = select(ExportJob)
     count_stmt = select(func.count()).select_from(ExportJob)
+    status = _enum_filter(params.status, ExportStatus, "status")
+    fmt = _enum_filter(params.format, ExportFormat, "format")
     if params.query:
         needle = f"%{params.query.strip().lower()}%"
         clause = or_(
@@ -286,15 +309,15 @@ def list_artifacts(
         )
         stmt = stmt.where(clause)
         count_stmt = count_stmt.where(clause)
-    if params.status and params.status.lower() != "all":
-        stmt = stmt.where(ExportJob.status == params.status)
-        count_stmt = count_stmt.where(ExportJob.status == params.status)
+    if status is not None:
+        stmt = stmt.where(ExportJob.status == status)
+        count_stmt = count_stmt.where(ExportJob.status == status)
     if params.preset_id:
         stmt = stmt.where(ExportJob.preset_id == params.preset_id)
         count_stmt = count_stmt.where(ExportJob.preset_id == params.preset_id)
-    if params.format:
-        stmt = stmt.where(ExportJob.format == params.format)
-        count_stmt = count_stmt.where(ExportJob.format == params.format)
+    if fmt is not None:
+        stmt = stmt.where(ExportJob.format == fmt)
+        count_stmt = count_stmt.where(ExportJob.format == fmt)
 
     total = int(db.scalar(count_stmt) or 0)
     page = resolve_page(params.page, params.page_size, total)
@@ -325,7 +348,7 @@ def _serve_artifact(db: Session, artifact_id: str, request: Request, user: Any) 
             "The signed artifact file is no longer present on this node. Regenerate the export."
         )
     if job.status != ExportStatus.READY:
-        raise ValidationError("This export failed to render and cannot be downloaded.")
+        raise AppValidationError("This export failed to render and cannot be downloaded.")
     append_user_audit(
         db,
         user,
@@ -379,6 +402,8 @@ def erp_queue(
 ) -> dict[str, Any]:
     stmt = select(ErpSyncJob)
     count_stmt = select(func.count()).select_from(ErpSyncJob)
+    state = _enum_filter(params.state, SyncJobState, "state")
+    target = _enum_filter(params.target, SyncTarget, "target")
     if params.query:
         needle = f"%{params.query.strip().lower()}%"
         clause = or_(
@@ -388,12 +413,12 @@ def erp_queue(
         )
         stmt = stmt.where(clause)
         count_stmt = count_stmt.where(clause)
-    if params.state and params.state.lower() != "all":
-        stmt = stmt.where(ErpSyncJob.state == params.state)
-        count_stmt = count_stmt.where(ErpSyncJob.state == params.state)
-    if params.target and params.target.lower() != "all":
-        stmt = stmt.where(ErpSyncJob.target == params.target)
-        count_stmt = count_stmt.where(ErpSyncJob.target == params.target)
+    if state is not None:
+        stmt = stmt.where(ErpSyncJob.state == state)
+        count_stmt = count_stmt.where(ErpSyncJob.state == state)
+    if target is not None:
+        stmt = stmt.where(ErpSyncJob.target == target)
+        count_stmt = count_stmt.where(ErpSyncJob.target == target)
 
     total = int(db.scalar(count_stmt) or 0)
     page = resolve_page(params.page, params.page_size, total)
@@ -563,7 +588,11 @@ def create_token(
         source_ip=client_ip(request),
     )
     db.add(token)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError("API token id collided with another request; retry.") from exc
     db.refresh(token)
     return {
         "record": serialize_api_token(token),
@@ -639,7 +668,11 @@ def create_webhook(
         source_ip=client_ip(request),
     )
     db.add(webhook)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError("Webhook id collided with another request; retry.") from exc
     db.refresh(webhook)
     return {
         "record": serialize_webhook(webhook),
@@ -725,6 +758,8 @@ def connector_dry_run(
     db: Session = Depends(get_db),
     kind: str = Query(default="auto"),
 ) -> dict[str, Any]:
+    if kind not in ("auto", "token", "webhook"):
+        raise AppValidationError(f"Invalid connector kind: {kind!r}")
     token: ApiToken | None = None
     webhook: WebhookEndpoint | None = None
     if kind in ("auto", "token"):

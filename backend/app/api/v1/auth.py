@@ -12,12 +12,13 @@ from datetime import timedelta
 
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import AuthContext, client_ip, get_auth_context, get_db
 from app.core.config import settings
 from app.core.enums import AuditModule, AuditOutcome, UserStatus
-from app.core.exceptions import UnauthorizedError
+from app.core.exceptions import ConflictError, UnauthorizedError
 from app.core.security import (
     generate_token,
     hash_password,
@@ -39,6 +40,14 @@ GENERIC_LOGIN_ERROR = (
 GENERIC_RESET_MESSAGE = (
     "If the account exists, a password reset request has been issued."
 )
+
+
+def _commit(db: Session, message: str) -> None:
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError(message) from exc
 
 
 def _find_user(db: Session, identifier: str) -> ConsoleUser | None:
@@ -88,7 +97,7 @@ def login(
             actor_role=(user.role_id if user else "anonymous"),
             source_ip=ip,
         )
-        db.commit()
+        _commit(db, "Sign-in could not be completed; retry.")
         raise UnauthorizedError(GENERIC_LOGIN_ERROR)
 
     now = as_utc(utcnow())
@@ -116,7 +125,7 @@ def login(
         target_resource=f"{user.username} ({user.operator_id})",
         source_ip=ip,
     )
-    db.commit()
+    _commit(db, "Sign-in could not be completed; retry.")
     db.refresh(session)
     return auth_bundle(user, session, host=settings.console_host, token=raw_token)
 
@@ -140,7 +149,7 @@ def logout(
             target_resource=f"{context.user.username} ({context.user.operator_id})",
             source_ip=client_ip(request),
         )
-        db.commit()
+        _commit(db, "Sign-out could not be completed; retry.")
     return {"ok": True, "message": "You have been signed out."}
 
 
@@ -197,7 +206,7 @@ def forgot_password(
             actor_role="anonymous",
             source_ip=ip,
         )
-    db.commit()
+    _commit(db, "Password reset request could not be completed; retry.")
 
     response: dict = {"ok": True, "message": GENERIC_RESET_MESSAGE}
     if _expose_reset_token():
@@ -239,7 +248,7 @@ def reset_password(
             actor_role="anonymous",
             source_ip=ip,
         )
-        db.commit()
+        _commit(db, "Password reset could not be completed; retry.")
         raise UnauthorizedError(
             "This password reset token is invalid or has expired."
         )
@@ -262,7 +271,7 @@ def reset_password(
         target_resource=f"{user.username} ({user.operator_id})",
         source_ip=ip,
     )
-    db.commit()
+    _commit(db, "Password reset could not be completed; retry.")
     return {
         "ok": True,
         "message": "Password updated. Sign in with the new password.",

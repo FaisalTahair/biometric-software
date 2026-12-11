@@ -24,6 +24,7 @@ import {
   formatBusinessDate,
   formatClock,
   formatDateLabel,
+  toApiError,
 } from '@/api'
 import type {
   EmployeeAuditAction,
@@ -217,11 +218,77 @@ function draftFrom(employee: EmployeeRecord): ProfileDraft {
   }
 }
 
+type FieldErrors = Partial<Record<keyof ProfileDraft, string>>
+
+// Email stays optional so clearing it can be saved as an empty value.
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const PHONE_PATTERN = /^\+?[\d\s().-]+$/
+
+function validateDraft(draft: ProfileDraft): FieldErrors {
+  const errors: FieldErrors = {}
+
+  if (!draft.name.trim()) errors.name = 'Full name is required'
+  if (!draft.designation.trim()) {
+    errors.designation = 'Designation is required'
+  }
+  if (!draft.department.trim()) errors.department = 'Department is required'
+  if (!draft.shift) errors.shift = 'Shift is required'
+  if (!draft.status) errors.status = 'Employment status is required'
+
+  const email = draft.email.trim()
+  if (email && !EMAIL_PATTERN.test(email)) {
+    errors.email = 'Enter a valid email address'
+  }
+
+  const phone = draft.phone.trim()
+  if (!phone) {
+    errors.phone = 'Phone number is required'
+  } else {
+    const digits = phone.replace(/\D/g, '')
+    if (!PHONE_PATTERN.test(phone)) {
+      errors.phone =
+        'Use digits only, with an optional leading +, spaces, hyphens or parentheses'
+    } else if (digits.length < 10) {
+      errors.phone = 'Phone number must have at least 10 digits'
+    } else if (digits.length > 15) {
+      errors.phone = 'Phone number must have at most 15 digits'
+    }
+  }
+
+  return errors
+}
+
+function patchFromDraft(draft: ProfileDraft): EmployeeProfilePatch {
+  return {
+    name: draft.name.trim(),
+    designation: draft.designation.trim(),
+    department: draft.department.trim(),
+    shift: draft.shift,
+    status: draft.status,
+    email: draft.email.trim(),
+    phone: draft.phone.trim(),
+  }
+}
+
+function messageFromError(error: unknown): string {
+  try {
+    const apiError: unknown = toApiError(error)
+    if (typeof apiError === 'string') return apiError
+    if (apiError && typeof apiError === 'object') {
+      const message = (apiError as { message?: unknown }).message
+      if (typeof message === 'string' && message.trim()) return message
+    }
+  } catch {
+    // Fall through to the generic message below.
+  }
+  return 'Unable to save changes. Please try again.'
+}
+
 interface EmployeeDrawerProps {
   employee: EmployeeRecord | null
   canManage: boolean
   onClose: () => void
-  onSaveProfile: (patch: EmployeeProfilePatch) => void
+  onSaveProfile: (patch: EmployeeProfilePatch) => void | Promise<void>
   onPushTemplates: (employee: EmployeeRecord) => void
 }
 
@@ -237,6 +304,11 @@ export function EmployeeDrawer({
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState<ProfileDraft | null>(null)
   const [formError, setFormError] = useState<string | null>(null)
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({})
+  const [confirming, setConfirming] = useState(false)
+  const [isSubmitting, setIsSubmitting] = useState(false)
+  // Local override so a cleared email shows empty before the parent refetches.
+  const [savedEmail, setSavedEmail] = useState<string | null>(null)
 
   const employeeId = employee?.id ?? null
 
@@ -244,6 +316,10 @@ export function EmployeeDrawer({
     setEditing(false)
     setDraft(null)
     setFormError(null)
+    setFieldErrors({})
+    setConfirming(false)
+    setIsSubmitting(false)
+    setSavedEmail(null)
   }, [employeeId])
 
   useEffect(() => {
@@ -269,16 +345,35 @@ export function EmployeeDrawer({
       : Math.round((terminals.synced / terminals.total) * 100)
   const anyEnrolled = employee.face.enrolled || employee.fingerprint.enrolled
 
+  const isDraftValid =
+    draft !== null && Object.keys(validateDraft(draft)).length === 0
+
   const startEditing = () => {
-    setDraft(draftFrom(employee))
+    const nextDraft = draftFrom(employee)
+    setDraft(nextDraft)
     setEditing(true)
     setFormError(null)
+    setFieldErrors(validateDraft(nextDraft))
+    setConfirming(false)
+    setIsSubmitting(false)
   }
 
   const cancelEditing = () => {
+    if (isSubmitting) return
     setEditing(false)
     setDraft(null)
     setFormError(null)
+    setFieldErrors({})
+    setConfirming(false)
+  }
+
+  const updateDraft = (patch: Partial<ProfileDraft>) => {
+    if (!draft) return
+    const nextDraft = { ...draft, ...patch }
+    setDraft(nextDraft)
+    setFormError(null)
+    setConfirming(false)
+    setFieldErrors(validateDraft(nextDraft))
   }
 
   const goToAttendance = () => {
@@ -288,31 +383,47 @@ export function EmployeeDrawer({
 
   const handleSave = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!draft) return
+    if (!draft || isSubmitting || confirming) return
 
-    const name = draft.name.trim()
-    if (!name) {
-      setFormError('Full name is required.')
-      return
-    }
-    const email = draft.email.trim()
-    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      setFormError('Enter a valid email address.')
+    const errors = validateDraft(draft)
+    setFieldErrors(errors)
+    if (Object.keys(errors).length > 0) {
+      setFormError('Please fix the highlighted fields before saving.')
       return
     }
 
-    onSaveProfile({
-      name,
-      designation: draft.designation.trim(),
-      department: draft.department,
-      shift: draft.shift,
-      status: draft.status,
-      email,
-      phone: draft.phone.trim(),
-    })
-    setEditing(false)
-    setDraft(null)
     setFormError(null)
+    setConfirming(true)
+  }
+
+  const executeSave = async () => {
+    if (!draft || isSubmitting) return
+
+    const errors = validateDraft(draft)
+    setFieldErrors(errors)
+    if (Object.keys(errors).length > 0) {
+      setConfirming(false)
+      setFormError('Please fix the highlighted fields before saving.')
+      return
+    }
+
+    setIsSubmitting(true)
+    try {
+      const patch = patchFromDraft(draft)
+      await Promise.resolve(onSaveProfile(patch))
+      // Email is always sent (empty string clears it); mirror it locally.
+      setSavedEmail(patch.email ?? null)
+      setConfirming(false)
+      setEditing(false)
+      setDraft(null)
+      setFieldErrors({})
+      setFormError(null)
+    } catch (error) {
+      setConfirming(false)
+      setFormError(messageFromError(error))
+    } finally {
+      setIsSubmitting(false)
+    }
   }
 
   return createPortal(
@@ -372,40 +483,87 @@ export function EmployeeDrawer({
 
               <div className="grid grid-cols-2 gap-2.5">
                 <label className="col-span-2 flex flex-col gap-1">
-                  <span className={fieldLabelClass}>Full name</span>
+                  <span className={fieldLabelClass}>
+                    Full name{' '}
+                    <span className="text-red-500" aria-hidden="true">
+                      *
+                    </span>
+                  </span>
                   <input
                     value={draft.name}
-                    onChange={(event) => {
-                      setDraft({ ...draft, name: event.target.value })
-                      setFormError(null)
-                    }}
+                    onChange={(event) => updateDraft({ name: event.target.value })}
+                    onBlur={() => setFieldErrors(validateDraft(draft))}
                     className={fieldClass}
                     aria-label="Full name"
+                    aria-invalid={Boolean(fieldErrors.name)}
+                    aria-describedby={
+                      fieldErrors.name ? 'employee-name-error' : undefined
+                    }
                     autoFocus
                   />
+                  {fieldErrors.name && (
+                    <p
+                      id="employee-name-error"
+                      className="text-[10px] text-red-600"
+                    >
+                      {fieldErrors.name}
+                    </p>
+                  )}
                 </label>
 
                 <label className="flex flex-col gap-1">
-                  <span className={fieldLabelClass}>Designation</span>
+                  <span className={fieldLabelClass}>
+                    Designation{' '}
+                    <span className="text-red-500" aria-hidden="true">
+                      *
+                    </span>
+                  </span>
                   <input
                     value={draft.designation}
                     onChange={(event) =>
-                      setDraft({ ...draft, designation: event.target.value })
+                      updateDraft({ designation: event.target.value })
                     }
+                    onBlur={() => setFieldErrors(validateDraft(draft))}
                     className={fieldClass}
                     aria-label="Designation"
+                    aria-invalid={Boolean(fieldErrors.designation)}
+                    aria-describedby={
+                      fieldErrors.designation
+                        ? 'employee-designation-error'
+                        : undefined
+                    }
                   />
+                  {fieldErrors.designation && (
+                    <p
+                      id="employee-designation-error"
+                      className="text-[10px] text-red-600"
+                    >
+                      {fieldErrors.designation}
+                    </p>
+                  )}
                 </label>
 
                 <label className="flex flex-col gap-1">
-                  <span className={fieldLabelClass}>Department</span>
+                  <span className={fieldLabelClass}>
+                    Department{' '}
+                    <span className="text-red-500" aria-hidden="true">
+                      *
+                    </span>
+                  </span>
                   <select
                     value={draft.department}
                     onChange={(event) =>
-                      setDraft({ ...draft, department: event.target.value })
+                      updateDraft({ department: event.target.value })
                     }
+                    onBlur={() => setFieldErrors(validateDraft(draft))}
                     className={fieldClass}
                     aria-label="Department"
+                    aria-invalid={Boolean(fieldErrors.department)}
+                    aria-describedby={
+                      fieldErrors.department
+                        ? 'employee-department-error'
+                        : undefined
+                    }
                   >
                     {DEPARTMENTS.map((department) => (
                       <option key={department} value={department}>
@@ -413,43 +571,83 @@ export function EmployeeDrawer({
                       </option>
                     ))}
                   </select>
+                  {fieldErrors.department && (
+                    <p
+                      id="employee-department-error"
+                      className="text-[10px] text-red-600"
+                    >
+                      {fieldErrors.department}
+                    </p>
+                  )}
                 </label>
 
                 <label className="flex flex-col gap-1">
-                  <span className={fieldLabelClass}>Shift</span>
+                  <span className={fieldLabelClass}>
+                    Shift{' '}
+                    <span className="text-red-500" aria-hidden="true">
+                      *
+                    </span>
+                  </span>
                   <select
                     value={draft.shift}
                     onChange={(event) =>
-                      setDraft({
-                        ...draft,
-                        shift: event.target.value as ShiftCode,
-                      })
+                      updateDraft({ shift: event.target.value as ShiftCode })
                     }
+                    onBlur={() => setFieldErrors(validateDraft(draft))}
                     className={fieldClass}
                     aria-label="Shift"
+                    aria-invalid={Boolean(fieldErrors.shift)}
+                    aria-describedby={
+                      fieldErrors.shift ? 'employee-shift-error' : undefined
+                    }
                   >
                     <option value="A">Shift A · {SHIFT_WINDOWS.A}</option>
                     <option value="B">Shift B · {SHIFT_WINDOWS.B}</option>
                     <option value="C">Shift C · {SHIFT_WINDOWS.C}</option>
                   </select>
+                  {fieldErrors.shift && (
+                    <p
+                      id="employee-shift-error"
+                      className="text-[10px] text-red-600"
+                    >
+                      {fieldErrors.shift}
+                    </p>
+                  )}
                 </label>
 
                 <label className="flex flex-col gap-1">
-                  <span className={fieldLabelClass}>Employment status</span>
+                  <span className={fieldLabelClass}>
+                    Employment status{' '}
+                    <span className="text-red-500" aria-hidden="true">
+                      *
+                    </span>
+                  </span>
                   <select
                     value={draft.status}
                     onChange={(event) =>
-                      setDraft({
-                        ...draft,
+                      updateDraft({
                         status: event.target.value as EmployeeStatus,
                       })
                     }
+                    onBlur={() => setFieldErrors(validateDraft(draft))}
                     className={fieldClass}
                     aria-label="Employment status"
+                    aria-invalid={Boolean(fieldErrors.status)}
+                    aria-describedby={
+                      fieldErrors.status ? 'employee-status-error' : undefined
+                    }
                   >
                     <option value="active">Active</option>
                     <option value="inactive">Inactive</option>
                   </select>
+                  {fieldErrors.status && (
+                    <p
+                      id="employee-status-error"
+                      className="text-[10px] text-red-600"
+                    >
+                      {fieldErrors.status}
+                    </p>
+                  )}
                 </label>
 
                 <label className="col-span-2 flex flex-col gap-1">
@@ -457,25 +655,51 @@ export function EmployeeDrawer({
                   <input
                     type="email"
                     value={draft.email}
-                    onChange={(event) => {
-                      setDraft({ ...draft, email: event.target.value })
-                      setFormError(null)
-                    }}
+                    onChange={(event) => updateDraft({ email: event.target.value })}
+                    onBlur={() => setFieldErrors(validateDraft(draft))}
                     className={fieldClass}
                     aria-label="Email"
+                    aria-invalid={Boolean(fieldErrors.email)}
+                    aria-describedby={
+                      fieldErrors.email ? 'employee-email-error' : undefined
+                    }
                   />
+                  {fieldErrors.email && (
+                    <p
+                      id="employee-email-error"
+                      className="text-[10px] text-red-600"
+                    >
+                      {fieldErrors.email}
+                    </p>
+                  )}
                 </label>
 
                 <label className="flex flex-col gap-1">
-                  <span className={fieldLabelClass}>Phone</span>
+                  <span className={fieldLabelClass}>
+                    Phone{' '}
+                    <span className="text-red-500" aria-hidden="true">
+                      *
+                    </span>
+                  </span>
                   <input
                     value={draft.phone}
-                    onChange={(event) =>
-                      setDraft({ ...draft, phone: event.target.value })
-                    }
+                    onChange={(event) => updateDraft({ phone: event.target.value })}
+                    onBlur={() => setFieldErrors(validateDraft(draft))}
                     className={fieldClass}
                     aria-label="Phone"
+                    aria-invalid={Boolean(fieldErrors.phone)}
+                    aria-describedby={
+                      fieldErrors.phone ? 'employee-phone-error' : undefined
+                    }
                   />
+                  {fieldErrors.phone && (
+                    <p
+                      id="employee-phone-error"
+                      className="text-[10px] text-red-600"
+                    >
+                      {fieldErrors.phone}
+                    </p>
+                  )}
                 </label>
 
                 <div className="flex flex-col gap-1">
@@ -493,6 +717,35 @@ export function EmployeeDrawer({
                 >
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                   <span>{formError}</span>
+                </div>
+              )}
+
+              {confirming && (
+                <div
+                  role="alertdialog"
+                  aria-label="Confirm profile save"
+                  className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-800"
+                >
+                  <p>Save these profile changes to the employee record?</p>
+                  <div className="mt-2 grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirming(false)}
+                      disabled={isSubmitting}
+                      className={secondaryButtonClass}
+                    >
+                      Review
+                    </button>
+                    <button
+                      type="button"
+                      onClick={executeSave}
+                      disabled={isSubmitting}
+                      className={primaryButtonClass}
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      {isSubmitting ? 'Saving…' : 'Confirm save'}
+                    </button>
+                  </div>
                 </div>
               )}
             </form>
@@ -535,7 +788,9 @@ export function EmployeeDrawer({
                     {formatBusinessDate(employee.joinedOn)}
                   </DetailRow>
                   <DetailRow label="Email">
-                    <span className="break-all">{employee.email}</span>
+                    <span className="break-all">
+                      {savedEmail !== null ? savedEmail : employee.email}
+                    </span>
                   </DetailRow>
                   <DetailRow label="Phone">{employee.phone}</DetailRow>
                   <DetailRow label="Last updated">
@@ -657,6 +912,7 @@ export function EmployeeDrawer({
                 <button
                   type="button"
                   onClick={cancelEditing}
+                  disabled={isSubmitting}
                   className={secondaryButtonClass}
                 >
                   Cancel
@@ -664,10 +920,11 @@ export function EmployeeDrawer({
                 <button
                   type="submit"
                   form="employee-edit-form"
+                  disabled={!isDraftValid || isSubmitting || confirming}
                   className={primaryButtonClass}
                 >
                   <Check className="h-3.5 w-3.5" />
-                  Save changes
+                  {isSubmitting ? 'Saving…' : 'Save changes'}
                 </button>
               </div>
             ) : (

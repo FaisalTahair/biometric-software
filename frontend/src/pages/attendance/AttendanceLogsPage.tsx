@@ -8,7 +8,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 
 import {
@@ -24,6 +24,8 @@ import {
   getUnmappedQueue,
   paginate,
   resolveAttendancePunch,
+  TERMINALS,
+  toApiError,
 } from '@/api'
 import type {
   AttendanceFilters,
@@ -47,6 +49,36 @@ interface ToastState {
   message: string
 }
 
+const LOAD_ERROR_FALLBACK =
+  'The attendance dataset could not be loaded from the LAN API.'
+
+const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/
+
+function isValidDateKey(value: string): boolean {
+  if (!DATE_KEY_PATTERN.test(value)) return false
+  const [year, month, day] = value.split('-').map(Number)
+  const date = new Date(Date.UTC(year, month - 1, day))
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  )
+}
+
+const STATUS_VALUES: readonly AttendanceFilters['status'][] = [
+  'all',
+  'verified',
+  'pending',
+  'flagged',
+  'unmapped',
+]
+const SHIFT_VALUES: readonly AttendanceFilters['shift'][] = ['all', 'A', 'B', 'C']
+const MODE_VALUES: readonly AttendanceFilters['mode'][] = [
+  'all',
+  'face',
+  'fingerprint',
+]
+
 export function AttendanceLogsPage() {
   const { user, can } = useAuth()
   const [searchParams] = useSearchParams()
@@ -69,7 +101,7 @@ export function AttendanceLogsPage() {
   )
   const [filters, setFilters] = useState<AttendanceFilters>(() => ({
     ...DEFAULT_ATTENDANCE_FILTERS,
-    query: paramEmployee,
+    query: paramEmployee.trim(),
     status: paramStatus === 'unmapped' ? 'unmapped' : initialStatus,
   }))
   const [page, setPage] = useState(1)
@@ -77,7 +109,9 @@ export function AttendanceLogsPage() {
   const [employees, setEmployees] = useState<readonly EmployeeOption[]>([])
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
+  const [dateError, setDateError] = useState<string | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
+  const reloadInFlight = useRef(false)
 
   const [selected, setSelected] = useState<AttendancePunch | null>(null)
   const [mapTarget, setMapTarget] = useState<AttendancePunch | null>(null)
@@ -94,6 +128,7 @@ export function AttendanceLogsPage() {
         if (cancelled) return
         setRecords(dataset.records)
         setEmployees(dataset.employees)
+        reloadInFlight.current = false
         setLoading(false)
         if (paramPunch) {
           const match = dataset.records.find(
@@ -105,11 +140,11 @@ export function AttendanceLogsPage() {
           if (match) setSelected(match)
         }
       })
-      .catch(() => {
+      .catch((error) => {
         if (cancelled) return
-        setLoadError(
-          'The attendance dataset could not be loaded from the LAN API.',
-        )
+        const message = toApiError(error).message.trim()
+        setLoadError(message || LOAD_ERROR_FALLBACK)
+        reloadInFlight.current = false
         setLoading(false)
       })
 
@@ -151,23 +186,68 @@ export function AttendanceLogsPage() {
     filters.status !== 'all' ||
     filters.query.trim().length > 0
 
+  const changePage = (next: number) => {
+    if (loading || !Number.isFinite(next)) return
+    setPage(Math.min(Math.max(1, Math.trunc(next)), pageWindow.pageCount))
+  }
+
   const updateFilters = (patch: Partial<AttendanceFilters>) => {
-    setFilters((current) => {
-      const next = { ...current, ...patch }
-      if (!next.fromDate) next.fromDate = ATTENDANCE_RANGE_START
-      if (!next.toDate) next.toDate = ATTENDANCE_TODAY
-      if (next.fromDate > next.toDate) {
-        if (patch.fromDate) next.toDate = next.fromDate
-        else next.fromDate = next.toDate
+    const next = { ...filters }
+
+    if (patch.query !== undefined) {
+      next.query = patch.query.trim().length === 0 ? '' : patch.query
+    }
+    if (patch.terminalId !== undefined) {
+      if (
+        patch.terminalId === 'all' ||
+        TERMINALS.some((terminal) => terminal.id === patch.terminalId)
+      ) {
+        next.terminalId = patch.terminalId
       }
-      return next
-    })
+    }
+    if (
+      patch.shift !== undefined &&
+      SHIFT_VALUES.includes(patch.shift)
+    ) {
+      next.shift = patch.shift
+    }
+    if (patch.mode !== undefined && MODE_VALUES.includes(patch.mode)) {
+      next.mode = patch.mode
+    }
+    if (patch.status !== undefined && STATUS_VALUES.includes(patch.status)) {
+      next.status = patch.status
+    }
+
+    if (patch.fromDate !== undefined || patch.toDate !== undefined) {
+      const nextFrom = patch.fromDate ?? filters.fromDate
+      const nextTo = patch.toDate ?? filters.toDate
+      if (!isValidDateKey(nextFrom) || !isValidDateKey(nextTo)) {
+        setDateError('Enter a valid start and end date (YYYY-MM-DD).')
+        return
+      }
+      if (nextFrom > nextTo) {
+        setDateError('Start date must be on or before the end date.')
+        return
+      }
+      next.fromDate = nextFrom
+      next.toDate = nextTo
+    }
+
+    setDateError(null)
+    setFilters(next)
     setPage(1)
   }
 
   const resetFilters = () => {
     setFilters({ ...DEFAULT_ATTENDANCE_FILTERS })
+    setDateError(null)
     setPage(1)
+  }
+
+  const requestReload = () => {
+    if (loading || reloadInFlight.current) return
+    reloadInFlight.current = true
+    setReloadKey((key) => key + 1)
   }
 
   const openMap = (record: AttendancePunch) => {
@@ -357,7 +437,8 @@ export function AttendanceLogsPage() {
             <p className="mt-0.5 text-red-600">{loadError}</p>
             <button
               type="button"
-              onClick={() => setReloadKey((key) => key + 1)}
+              onClick={requestReload}
+              disabled={loading}
               className="mt-1.5 font-medium text-red-800 underline underline-offset-2"
             >
               Retry request
@@ -371,6 +452,15 @@ export function AttendanceLogsPage() {
           aria-labelledby="attendance-logs-tab"
           className="space-y-3"
         >
+          {dateError && (
+            <p
+              role="alert"
+              className="rounded-md border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-700"
+            >
+              {dateError}
+            </p>
+          )}
+
           <AttendanceFilterBar
             filters={filters}
             dirty={dirty}
@@ -392,7 +482,7 @@ export function AttendanceLogsPage() {
                   from={pageWindow.from}
                   to={pageWindow.to}
                   total={pageWindow.total}
-                  onPageChange={setPage}
+                  onPageChange={changePage}
                 />
               ) : undefined
             }

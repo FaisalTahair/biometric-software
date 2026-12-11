@@ -155,3 +155,23 @@ def permissions_for(slug: RoleSlug | str) -> tuple[Permission, ...]:
 
     definition = _definition(slug)
     return definition.grants if definition else ()
+
+
+KNOWN_PERMISSIONS: frozenset[Permission] = frozenset(
+    grant for definition in ROLE_DEFINITIONS for grant in definition.grants
+)
+
+
+def is_known_permission(permission: str) -> bool:
+    return permission in KNOWN_PERMISSIONS
+
+
+def validate_permission(permission: str) -> Permission:
+    """Reject typoed grants at wiring time instead of silently denying them."""
+
+    if not is_known_permission(permission):
+        raise ValueError(
+            f"Unknown permission {permission!r}; expected one of: "
+            f"{', '.join(sorted(KNOWN_PERMISSIONS))}."
+        )
+    return permission

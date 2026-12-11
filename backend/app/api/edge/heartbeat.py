@@ -5,9 +5,11 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import AuthContext, client_ip, get_db, require_permission
+from app.core.exceptions import ConflictError
 from app.schemas.device_sync import HeartbeatRequest
 from app.services.ingestion_svc import apply_heartbeat, load_device
 from app.services.serializers import serialize_device
@@ -33,7 +35,13 @@ def heartbeat(
         actor_role=user.role_id,
         source_ip=source_ip,
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError(
+            "Heartbeat conflicts with existing terminal state; retry."
+        ) from exc
     return {
         "device": serialize_device(device),
         "auditRef": audit_ref,

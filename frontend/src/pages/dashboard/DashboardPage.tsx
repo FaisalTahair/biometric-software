@@ -6,6 +6,7 @@ import {
   findPunchById,
   formatClock,
   formatDashboardDate,
+  toApiError,
 } from '@/api'
 import type { DashboardSnapshot, Punch } from '@/api'
 
@@ -21,6 +22,7 @@ export function DashboardPage() {
   const [paused, setPaused] = useState(false)
   const [selectedPunch, setSelectedPunch] = useState<Punch | null>(null)
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const sequenceRef = useRef(0)
 
   useEffect(() => {
@@ -33,8 +35,13 @@ export function DashboardPage() {
         setLastUpdated(new Date())
         setLoading(false)
       })
-      .catch(() => {
-        if (!cancelled) setLoading(false)
+      .catch((cause) => {
+        if (cancelled) return
+        setError(
+          toApiError(cause).message.trim() ||
+            'The dashboard snapshot could not be loaded. Reload to retry.',
+        )
+        setLoading(false)
       })
     return () => {
       cancelled = true
@@ -76,7 +83,8 @@ export function DashboardPage() {
             Operational Dashboard
           </h1>
           <p className="mt-0.5 text-[12px] text-slate-500">
-            {formatDashboardDate()} · Shift B active · Times in Asia/Kolkata (IST)
+            {error ??
+              `${formatDashboardDate()} · Shift B active · Times in Asia/Kolkata (IST)`}
           </p>
         </div>
         <div className="flex items-center gap-3 text-[11px] text-slate-500">

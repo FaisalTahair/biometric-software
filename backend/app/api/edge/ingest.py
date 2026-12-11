@@ -5,9 +5,11 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import AuthContext, client_ip, get_db, require_permission
+from app.core.exceptions import ConflictError
 from app.schemas.device_sync import EdgeIngestRequest
 from app.services.ingestion_svc import ingest_punches, load_device
 from app.services.serializers import device_audit_trail, serialize_device
@@ -34,7 +36,13 @@ def ingest(
         source_ip=source_ip,
         reason=payload.audit_reason,
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError(
+            "Batch conflicts with existing punches; retry after refreshing."
+        ) from exc
 
     accepted = len(result.accepted)
     return {

@@ -15,6 +15,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, KeyboardEvent } from 'react'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 
+import { toApiError } from '@/api/client'
 import { DEMO_ACCOUNTS, LAN_CONTEXT, ROLE_LABELS, useAuth } from '@/store'
 import type { DemoAccount } from '@/store'
 
@@ -28,6 +29,56 @@ import {
 
 interface LoginLocationState {
   from?: { pathname?: string }
+}
+
+const MAX_IDENTIFIER_LENGTH = 120
+const MIN_IDENTIFIER_LENGTH = 2
+const MAX_PASSWORD_LENGTH = 128
+const MIN_PASSWORD_LENGTH = 8
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const UPPERCASE_PATTERN = /[A-Z]/
+const LOWERCASE_PATTERN = /[a-z]/
+const NUMBER_PATTERN = /[0-9]/
+const SYMBOL_PATTERN = /[!@#$%^&*()_+\-=[\]{}|;':",.<>/?\\`~]/
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/
+
+// Usernames and operator IDs are not emails; only shape-check values that contain '@'.
+function identifierIssue(value: string): string | null {
+  const trimmed = value.trim()
+  if (!trimmed) return 'Enter your username, operator ID, or email.'
+  if (trimmed.length < MIN_IDENTIFIER_LENGTH) {
+    return `Use at least ${MIN_IDENTIFIER_LENGTH} characters.`
+  }
+  if (trimmed.length > MAX_IDENTIFIER_LENGTH) {
+    return `Username must be ${MAX_IDENTIFIER_LENGTH} characters or fewer.`
+  }
+  if (trimmed.includes('@') && !EMAIL_PATTERN.test(trimmed)) {
+    return 'That email address looks incomplete.'
+  }
+  return null
+}
+
+function passwordChecks(password: string) {
+  return [
+    { label: `At least ${MIN_PASSWORD_LENGTH} characters`, met: password.length >= MIN_PASSWORD_LENGTH },
+    { label: 'At least 1 uppercase letter (A-Z)', met: UPPERCASE_PATTERN.test(password) },
+    { label: 'At least 1 lowercase letter (a-z)', met: LOWERCASE_PATTERN.test(password) },
+    { label: 'At least 1 number (0-9)', met: NUMBER_PATTERN.test(password) },
+    { label: 'At least 1 special symbol', met: SYMBOL_PATTERN.test(password) },
+    { label: 'No control characters', met: !CONTROL_CHAR_PATTERN.test(password) },
+  ]
+}
+
+function validateCredentials(identifier: string, password: string): string | null {
+  const issue = identifierIssue(identifier)
+  if (issue) return issue
+  if (!password) return 'Enter your password.'
+  const failed = passwordChecks(password).find((check) => !check.met)
+  if (failed) return 'Password does not meet all the requirements below.'
+  if (password.length > MAX_PASSWORD_LENGTH) {
+    return `Password must be ${MAX_PASSWORD_LENGTH} characters or fewer.`
+  }
+  return null
 }
 
 export function LoginPage() {
@@ -47,8 +98,19 @@ export function LoginPage() {
   const [capsLock, setCapsLock] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [identifierTouched, setIdentifierTouched] = useState(false)
 
   const identifierRef = useRef<HTMLInputElement>(null)
+  const passwordRef = useRef<HTMLInputElement>(null)
+  const submittingRef = useRef(false)
+
+  const trimmedIdentifier = identifier.trim()
+  const showIdentifierError =
+    identifierTouched ||
+    trimmedIdentifier.includes('@') ||
+    trimmedIdentifier.length > MAX_IDENTIFIER_LENGTH
+  const identifierError = showIdentifierError ? identifierIssue(identifier) : null
+  const checks = passwordChecks(password)
 
   useEffect(() => {
     identifierRef.current?.focus()
@@ -68,20 +130,39 @@ export function LoginPage() {
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (loading) return
+    if (loading || submittingRef.current) return
 
-    setError(null)
-    setLoading(true)
+    // Trim the identifier only; password whitespace is meaningful.
+    if (trimmedIdentifier !== identifier) setIdentifier(trimmedIdentifier)
+    setIdentifierTouched(true)
 
-    const outcome = await login({ identifier, password })
-    if (outcome.ok) {
-      const from = (location.state as LoginLocationState | null)?.from?.pathname ?? '/'
-      navigate(from, { replace: true })
+    const validationError = validateCredentials(trimmedIdentifier, password)
+    if (validationError) {
+      setError(validationError)
+      if (identifierIssue(trimmedIdentifier)) identifierRef.current?.focus()
+      else passwordRef.current?.focus()
       return
     }
 
-    setError(outcome.error)
-    setLoading(false)
+    setError(null)
+    submittingRef.current = true
+    setLoading(true)
+
+    try {
+      const outcome = await login({ identifier: trimmedIdentifier, password })
+      if (outcome.ok) {
+        const from = (location.state as LoginLocationState | null)?.from?.pathname ?? '/'
+        navigate(from, { replace: true })
+        return
+      }
+      setError('Invalid username or password. Please try again.')
+      // shortcut: generic message hides lockout guidance too; upgrade when login() exposes error codes.
+    } catch (cause) {
+      setError(toApiError(cause).message)
+    } finally {
+      submittingRef.current = false
+      setLoading(false)
+    }
   }
 
   return (
@@ -160,14 +241,22 @@ export function LoginPage() {
               type="text"
               value={identifier}
               onChange={(event) => setIdentifier(event.target.value)}
+              onBlur={() => {
+                setIdentifierTouched(true)
+                setIdentifier((current) => current.trim())
+              }}
               className={`${authInputClass} pl-9`}
               placeholder="e.g. admin or OP-1001"
               autoComplete="username"
               autoCapitalize="none"
               spellCheck={false}
+              aria-invalid={Boolean(identifierError)}
               disabled={loading}
             />
           </div>
+          {identifierError && (
+            <p className="mt-1.5 text-[11px] font-medium text-amber-600">{identifierError}</p>
+          )}
         </div>
 
         <div>
@@ -183,6 +272,7 @@ export function LoginPage() {
             <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <input
               id="password"
+              ref={passwordRef}
               type={showPassword ? 'text' : 'password'}
               value={password}
               onChange={(event) => setPassword(event.target.value)}
@@ -211,6 +301,21 @@ export function LoginPage() {
               Caps Lock is on
             </p>
           )}
+
+          {password.length > 0 && (
+            <ul className="mt-1.5 space-y-0.5 text-[11px]">
+              {checks.map((check) => (
+                <li key={check.label} className={check.met ? 'text-emerald-600' : 'text-red-600'}>
+                  {check.label}
+                </li>
+              ))}
+              {password.length > MAX_PASSWORD_LENGTH && (
+                <li className="text-red-600">
+                  At most {MAX_PASSWORD_LENGTH} characters
+                </li>
+              )}
+            </ul>
+          )}
         </div>
 
         {error && (
@@ -225,7 +330,7 @@ export function LoginPage() {
 
         <button
           type="submit"
-          disabled={loading || !identifier.trim() || !password}
+          disabled={loading}
           className={authPrimaryButtonClass}
         >
           {loading ? (

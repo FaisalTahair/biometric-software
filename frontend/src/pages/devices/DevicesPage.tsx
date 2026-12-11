@@ -25,6 +25,7 @@ import {
   ingestUsbBundle,
   paginate,
   sortDevicesByHealth,
+  toApiError,
 } from '@/api'
 import type {
   DeviceCommandKind,
@@ -61,8 +62,8 @@ export function DevicesPage() {
   const { user, can } = useAuth()
   const [searchParams] = useSearchParams()
 
-  const paramTerminal = searchParams.get('terminal') ?? ''
-  const paramStatus = searchParams.get('status')
+  const paramTerminal = (searchParams.get('terminal') ?? '').trim()
+  const paramStatus = searchParams.get('status')?.trim() ?? null
 
   const [devices, setDevices] = useState<DeviceRecord[]>([])
   const [loading, setLoading] = useState(true)
@@ -79,6 +80,7 @@ export function DevicesPage() {
   const [command, setCommand] = useState<CommandTarget | null>(null)
   const [usbTargetId, setUsbTargetId] = useState<string | null>(null)
   const [toast, setToast] = useState<ToastState | null>(null)
+  const [busy, setBusy] = useState<'command' | 'usb' | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -98,10 +100,11 @@ export function DevicesPage() {
           if (match) setSelectedId(match.id)
         }
       })
-      .catch(() => {
+      .catch((error) => {
         if (cancelled) return
         setLoadError(
-          'The device fleet could not be loaded from the LAN API.',
+          toApiError(error).message ||
+            'The device fleet could not be loaded from the LAN API.',
         )
         setLoading(false)
       })
@@ -147,12 +150,27 @@ export function DevicesPage() {
     filters.mode !== 'all'
 
   const updateFilters = (patch: Partial<DeviceFilters>) => {
-    setFilters((current) => ({ ...current, ...patch }))
+    const next: Partial<DeviceFilters> = { ...patch }
+    if (next.query !== undefined) next.query = next.query.trim()
+    if (
+      next.status !== undefined &&
+      next.status !== 'all' &&
+      !isDeviceStatus(next.status)
+    ) {
+      next.status = 'all'
+    }
+    setFilters((current) => ({ ...current, ...next }))
     setPage(1)
   }
 
   const resetFilters = () => {
-    setFilters({ ...DEFAULT_DEVICE_FILTERS })
+    setFilters({
+      ...DEFAULT_DEVICE_FILTERS,
+      query: DEFAULT_DEVICE_FILTERS.query.trim(),
+      status: isDeviceStatus(DEFAULT_DEVICE_FILTERS.status)
+        ? DEFAULT_DEVICE_FILTERS.status
+        : 'all',
+    })
     setPage(1)
   }
 
@@ -162,31 +180,85 @@ export function DevicesPage() {
     )
   }
 
-  const handleCommandConfirm = (reason: string) => {
+  const handleCommandConfirm = async (reason: string) => {
+    if (busy) return
     if (!commandDevice || !command || !user) return
-    const actor = `${user.displayName} (${user.operatorId})`
-    const result = applyDeviceCommand(commandDevice, {
-      kind: command.kind,
-      reason,
-      actor,
-    })
+    const cleanReason = reason.trim()
+    if (!cleanReason) {
+      setToast({
+        tone: 'warning',
+        message: 'A reason is required before this command can be queued.',
+      })
+      return
+    }
 
-    replaceDevice(result.device)
-    setCommand(null)
-    setToast({
-      tone: result.queued ? 'warning' : 'success',
-      message: result.message,
-    })
+    const actor = `${user.displayName} (${user.operatorId})`
+    setBusy('command')
+    try {
+      const result = applyDeviceCommand(commandDevice, {
+        kind: command.kind,
+        reason: cleanReason,
+        actor,
+      })
+
+      replaceDevice(result.device)
+      setCommand(null)
+      setToast({
+        tone: result.queued ? 'warning' : 'success',
+        message: result.message,
+      })
+    } catch (error) {
+      setToast({
+        tone: 'warning',
+        message:
+          toApiError(error).message ||
+          'The device command could not be queued.',
+      })
+    } finally {
+      setBusy(null)
+    }
   }
 
-  const handleUsbConfirm = (bundle: UsbBundle, reason: string) => {
+  const handleUsbConfirm = async (bundle: UsbBundle, reason: string) => {
+    if (busy) return
     if (!usbTarget || !user) return
-    const actor = `${user.displayName} (${user.operatorId})`
-    const result = ingestUsbBundle(usbTarget, bundle, { reason, actor })
+    const cleanReason = reason.trim()
+    if (!cleanReason) {
+      setToast({
+        tone: 'warning',
+        message: 'A reason is required before this bundle can be imported.',
+      })
+      return
+    }
+    if (!bundle) {
+      setToast({
+        tone: 'warning',
+        message: 'Select a valid USB audit bundle before importing.',
+      })
+      return
+    }
 
-    replaceDevice(result.device)
-    setUsbTargetId(null)
-    setToast({ tone: 'success', message: result.message })
+    const actor = `${user.displayName} (${user.operatorId})`
+    setBusy('usb')
+    try {
+      const result = ingestUsbBundle(usbTarget, bundle, {
+        reason: cleanReason,
+        actor,
+      })
+
+      replaceDevice(result.device)
+      setUsbTargetId(null)
+      setToast({ tone: 'success', message: result.message })
+    } catch (error) {
+      setToast({
+        tone: 'warning',
+        message:
+          toApiError(error).message ||
+          'The USB audit bundle could not be imported.',
+      })
+    } finally {
+      setBusy(null)
+    }
   }
 
   const ToastIcon =
@@ -284,7 +356,11 @@ export function DevicesPage() {
                   to={pageWindow.to}
                   total={pageWindow.total}
                   filtered={dirty}
-                  onPageChange={setPage}
+                  onPageChange={(next) =>
+                    setPage(
+                      Math.max(1, Math.min(next, pageWindow.pageCount || 1)),
+                    )
+                  }
                 />
               ) : undefined
             }
@@ -307,7 +383,9 @@ export function DevicesPage() {
         <DeviceCommandModal
           device={commandDevice}
           kind={command.kind}
-          onClose={() => setCommand(null)}
+          onClose={() => {
+            if (!busy) setCommand(null)
+          }}
           onConfirm={handleCommandConfirm}
         />
       )}
@@ -315,7 +393,9 @@ export function DevicesPage() {
       {usbTarget && (
         <UsbImportModal
           device={usbTarget}
-          onClose={() => setUsbTargetId(null)}
+          onClose={() => {
+            if (!busy) setUsbTargetId(null)
+          }}
           onConfirm={handleUsbConfirm}
         />
       )}

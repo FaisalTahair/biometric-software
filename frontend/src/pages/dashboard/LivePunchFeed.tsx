@@ -46,6 +46,16 @@ const VERIFICATION_META: Record<
   },
 }
 
+const isShiftFilter = (value: string): value is ShiftCode | 'all' =>
+  value === 'all' || value === 'A' || value === 'B' || value === 'C'
+
+const isStatusFilter = (value: string): value is VerificationStatus | 'all' =>
+  value === 'all' ||
+  value === 'verified' ||
+  value === 'manual_override' ||
+  value === 'failed' ||
+  value === 'pending'
+
 interface LivePunchFeedProps {
   punches: readonly Punch[]
   loading: boolean
@@ -125,7 +135,12 @@ export function LivePunchFeed({
         <select
           aria-label="Filter by terminal"
           value={filters.terminalId}
-          onChange={(event) => updateFilter('terminalId', event.target.value)}
+          onChange={(event) => {
+            const value = event.target.value
+            const valid =
+              value === 'all' || TERMINALS.some((terminal) => terminal.id === value)
+            updateFilter('terminalId', valid ? value : 'all')
+          }}
           className="h-7 max-w-[172px] rounded-md border border-slate-300 bg-white px-1.5 text-[11px] text-slate-700 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20"
         >
           <option value="all">All terminals</option>
@@ -140,9 +155,10 @@ export function LivePunchFeed({
         <select
           aria-label="Filter by shift"
           value={filters.shift}
-          onChange={(event) =>
-            updateFilter('shift', event.target.value as ShiftCode | 'all')
-          }
+          onChange={(event) => {
+            const value = event.target.value
+            updateFilter('shift', isShiftFilter(value) ? value : 'all')
+          }}
           className="h-7 w-[96px] rounded-md border border-slate-300 bg-white px-1.5 text-[11px] text-slate-700 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20"
         >
           <option value="all">All shifts</option>
@@ -154,12 +170,10 @@ export function LivePunchFeed({
         <select
           aria-label="Filter by verification status"
           value={filters.status}
-          onChange={(event) =>
-            updateFilter(
-              'status',
-              event.target.value as VerificationStatus | 'all',
-            )
-          }
+          onChange={(event) => {
+            const value = event.target.value
+            updateFilter('status', isStatusFilter(value) ? value : 'all')
+          }}
           className="h-7 w-[116px] rounded-md border border-slate-300 bg-white px-1.5 text-[11px] text-slate-700 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20"
         >
           <option value="all">All statuses</option>
@@ -175,6 +189,7 @@ export function LivePunchFeed({
             type="search"
             value={filters.query}
             onChange={(event) => updateFilter('query', event.target.value)}
+            onBlur={(event) => updateFilter('query', event.target.value.trim())}
             placeholder="Name, code, terminal…"
             aria-label="Search punches"
             className="h-7 w-full rounded-md border border-slate-300 bg-white pl-[26px] pr-2 text-[11px] text-slate-700 outline-none placeholder:text-slate-400 focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20"

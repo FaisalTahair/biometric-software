@@ -7,6 +7,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import case, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import AuthContext, get_db, require_permission
@@ -22,7 +23,7 @@ from app.core.enums import (
     ShiftCode,
     TemplateKind,
 )
-from app.core.exceptions import NotFoundError, ValidationError
+from app.core.exceptions import AppValidationError, ConflictError, NotFoundError
 from app.core.security import utcnow
 from app.db.models import AttendanceLog, BiometricDevice, Employee
 from app.schemas.device_sync import (
@@ -59,7 +60,7 @@ def _enum_filter(value: str | None, enum_cls: Any, label: str) -> Any:
     try:
         return enum_cls(cleaned)
     except ValueError as exc:
-        raise ValidationError(f"Invalid {label}: {value!r}") from exc
+        raise AppValidationError(f"Invalid {label}: {value!r}") from exc
 
 
 def _clean(value: str | None) -> str | None:
@@ -606,7 +607,13 @@ def usb_import(
     device.audit_ref = audit.audit_ref
     for log in inserted:
         log.audit_ref = audit.audit_ref
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError(
+            "USB bundle conflicts with existing attendance records; refresh and retry."
+        ) from exc
 
     message = (
         f"{accepted} punches ingested from {file_name}. "

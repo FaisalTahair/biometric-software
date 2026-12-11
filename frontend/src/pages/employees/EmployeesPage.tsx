@@ -7,7 +7,7 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 
 import {
@@ -24,6 +24,7 @@ import {
   paginate,
   queueTemplatePush,
   sortEmployeesByName,
+  toApiError,
   updateEmployeeProfile,
 } from '@/api'
 import type {
@@ -56,6 +57,124 @@ function isSyncFilter(value: string | null): value is EmployeeSyncFilter {
   )
 }
 
+const CONTROL_CHAR = /[\u0000-\u001f\u007f]/
+const CONTROL_CHAR_GLOBAL = /[\u0000-\u001f\u007f]/g
+const MAX_QUERY_LENGTH = 80
+const MAX_CHOICE_LENGTH = 48
+const MAX_REFERENCE_LENGTH = 120
+const MAX_PROFILE_TEXT_LENGTH = 120
+const MAX_PUSH_REASON_LENGTH = 240
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
+const REQUIRED_PROFILE_KEYS = new Set([
+  'name',
+  'fullName',
+  'displayName',
+  'code',
+  'employeeCode',
+  'employeeId',
+  'department',
+  'designation',
+])
+const NAME_PROFILE_KEYS = new Set(['name', 'fullName', 'displayName'])
+const EMAIL_KEY_PATTERN = /email/i
+const NUMERIC_KEY_PATTERN = /(count|age|capacity|limit|score|weight)/i
+const LOAD_ERROR_FALLBACK =
+  'The employee roster could not be loaded from the LAN API.'
+
+function sanitizeSearchInput(value: unknown, maxLength: number): string {
+  if (typeof value !== 'string') return ''
+  return value.replace(CONTROL_CHAR_GLOBAL, '').slice(0, maxLength)
+}
+
+function sanitizeChoice(value: unknown): string
+function sanitizeChoice<T extends string>(value: T, fallback: T): T
+function sanitizeChoice(value: unknown, fallback = 'all'): string {
+  if (typeof value !== 'string') return fallback
+  const cleaned = value
+    .replace(CONTROL_CHAR_GLOBAL, '')
+    .trim()
+    .slice(0, MAX_CHOICE_LENGTH)
+  return cleaned || fallback
+}
+
+function fieldLabel(key: string): string {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/^./, (character) => character.toUpperCase())
+}
+
+function validateProfilePatch(patch: EmployeeProfilePatch): string | null {
+  if (!patch || typeof patch !== 'object') {
+    return 'Profile changes could not be read. Please retry.'
+  }
+  const entries = Object.entries(
+    patch as unknown as Record<string, unknown>,
+  )
+  if (entries.length === 0) return 'No profile changes were detected.'
+
+  for (const [key, value] of entries) {
+    const label = fieldLabel(key)
+    if (typeof value === 'string') {
+      if (CONTROL_CHAR.test(value)) {
+        return `${label} contains unsupported characters.`
+      }
+      const trimmed = value.trim()
+      if (REQUIRED_PROFILE_KEYS.has(key) && trimmed.length === 0) {
+        return `${label} is required.`
+      }
+      if (
+        trimmed !== value &&
+        (REQUIRED_PROFILE_KEYS.has(key) || EMAIL_KEY_PATTERN.test(key))
+      ) {
+        return `${label} cannot start or end with spaces.`
+      }
+      if (
+        NAME_PROFILE_KEYS.has(key) &&
+        trimmed.length > 0 &&
+        trimmed.length < 2
+      ) {
+        return `${label} must be at least 2 characters.`
+      }
+      if (trimmed.length > MAX_PROFILE_TEXT_LENGTH) {
+        return `${label} must be ${MAX_PROFILE_TEXT_LENGTH} characters or fewer.`
+      }
+      if (
+        EMAIL_KEY_PATTERN.test(key) &&
+        trimmed.length > 0 &&
+        !EMAIL_PATTERN.test(trimmed)
+      ) {
+        return `Enter a valid email address for ${label.toLowerCase()}.`
+      }
+    } else if (typeof value === 'number') {
+      if (!Number.isFinite(value)) {
+        return `${label} must be a valid number.`
+      }
+      if (NUMERIC_KEY_PATTERN.test(key) && value < 0) {
+        return `${label} cannot be negative.`
+      }
+    }
+  }
+  return null
+}
+
+// Strips stack traces and control characters from API failures before display.
+function describeApiError(error: unknown, fallback: string): string {
+  const normalized: unknown = toApiError(error)
+  const raw =
+    typeof normalized === 'string'
+      ? normalized
+      : normalized &&
+          typeof normalized === 'object' &&
+          'message' in normalized
+        ? String((normalized as { message?: unknown }).message ?? '')
+        : ''
+  const firstLine = raw
+    .replace(CONTROL_CHAR_GLOBAL, ' ')
+    .split('\n')[0]
+    .trim()
+  return firstLine ? firstLine.slice(0, 180) : fallback
+}
+
 export function EmployeesPage() {
   const { user, can } = useAuth()
   const [searchParams] = useSearchParams()
@@ -77,6 +196,8 @@ export function EmployeesPage() {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [pushTargetId, setPushTargetId] = useState<string | null>(null)
   const [toast, setToast] = useState<ToastState | null>(null)
+  const saveLockRef = useRef(false)
+  const pushLockRef = useRef(false)
 
   useEffect(() => {
     let cancelled = false
@@ -86,21 +207,23 @@ export function EmployeesPage() {
     fetchEmployeeDataset()
       .then((dataset) => {
         if (cancelled) return
-        setEmployees(dataset.employees)
+        const roster = Array.isArray(dataset.employees)
+          ? dataset.employees
+          : []
+        setEmployees(roster)
         setLoading(false)
-        if (paramEmployee) {
-          const match = findEmployeeByReference(
-            dataset.employees,
-            paramEmployee,
-          )
+        const reference = sanitizeSearchInput(
+          paramEmployee,
+          MAX_REFERENCE_LENGTH,
+        ).trim()
+        if (reference) {
+          const match = findEmployeeByReference(roster, reference)
           if (match) setSelectedId(match.id)
         }
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) return
-        setLoadError(
-          'The employee roster could not be loaded from the LAN API.',
-        )
+        setLoadError(describeApiError(error, LOAD_ERROR_FALLBACK))
         setLoading(false)
       })
 
@@ -115,13 +238,27 @@ export function EmployeesPage() {
     return () => window.clearTimeout(timer)
   }, [toast])
 
-  const filtered = useMemo(
-    () => sortEmployeesByName(filterEmployees(employees, filters)),
-    [employees, filters],
+  const safeFilters = useMemo<EmployeeFilters>(
+    () => ({
+      ...filters,
+      query: sanitizeSearchInput(filters.query, MAX_QUERY_LENGTH).trim(),
+      department: sanitizeChoice(filters.department),
+      shift: sanitizeChoice(filters.shift, 'all'),
+      status: sanitizeChoice(filters.status, 'all'),
+      sync: isSyncFilter(filters.sync) ? filters.sync : 'all',
+    }),
+    [filters],
   )
+
+  const filtered = useMemo(
+    () => sortEmployeesByName(filterEmployees(employees, safeFilters)),
+    [employees, safeFilters],
+  )
+  const safePage =
+    Number.isFinite(page) && page > 0 ? Math.trunc(page) : 1
   const pageWindow = useMemo(
-    () => paginate(filtered, page, EMPLOYEE_PAGE_SIZE),
-    [filtered, page],
+    () => paginate(filtered, safePage, EMPLOYEE_PAGE_SIZE),
+    [filtered, safePage],
   )
   const summary = useMemo(() => getEmployeeSummary(employees), [employees])
 
@@ -136,14 +273,22 @@ export function EmployeesPage() {
   }, [page, pageWindow.page])
 
   const dirty =
-    filters.query.trim().length > 0 ||
-    filters.department !== 'all' ||
-    filters.shift !== 'all' ||
-    filters.status !== 'all' ||
-    filters.sync !== 'all'
+    safeFilters.query.length > 0 ||
+    safeFilters.department !== 'all' ||
+    safeFilters.shift !== 'all' ||
+    safeFilters.status !== 'all' ||
+    safeFilters.sync !== 'all'
 
   const updateFilters = (patch: Partial<EmployeeFilters>) => {
-    setFilters((current) => ({ ...current, ...patch }))
+    setFilters((current) => {
+      const next: EmployeeFilters = { ...current, ...patch }
+      next.query = sanitizeSearchInput(next.query, MAX_QUERY_LENGTH)
+      next.department = sanitizeChoice(next.department)
+      next.shift = sanitizeChoice(next.shift, 'all')
+      next.status = sanitizeChoice(next.status, 'all')
+      next.sync = isSyncFilter(next.sync) ? next.sync : 'all'
+      return next
+    })
     setPage(1)
   }
 
@@ -153,21 +298,55 @@ export function EmployeesPage() {
   }
 
   const handleSaveProfile = (patch: EmployeeProfilePatch) => {
-    if (!selected || !user) return
-    const actor = `${user.displayName} (${user.operatorId})`
-    const target = selected
+    if (saveLockRef.current) {
+      setToast({
+        tone: 'warning',
+        message: 'A profile save is already in progress. Please wait.',
+      })
+      return
+    }
+    if (!user || !selected) {
+      setToast({
+        tone: 'warning',
+        message: 'Select an employee and sign in before saving profile changes.',
+      })
+      return
+    }
+    const displayName =
+      typeof user.displayName === 'string' ? user.displayName.trim() : ''
+    const operatorId =
+      typeof user.operatorId === 'string' ? user.operatorId.trim() : ''
+    if (!displayName || !operatorId) {
+      setToast({
+        tone: 'warning',
+        message: 'Your operator details are incomplete. Sign in again to save.',
+      })
+      return
+    }
+    const validationError = validateProfilePatch(patch)
+    if (validationError) {
+      setToast({ tone: 'warning', message: validationError })
+      return
+    }
 
-    setEmployees((current) =>
-      current.map((employee) =>
-        employee.id === target.id
-          ? updateEmployeeProfile(employee, patch, actor)
-          : employee,
-      ),
-    )
-    setToast({
-      tone: 'success',
-      message: `${target.code} profile updated. Change recorded in the audit trail.`,
-    })
+    const actor = `${displayName} (${operatorId})`
+    const target = selected
+    saveLockRef.current = true
+    try {
+      setEmployees((current) =>
+        current.map((employee) =>
+          employee.id === target.id
+            ? updateEmployeeProfile(employee, patch, actor)
+            : employee,
+        ),
+      )
+      setToast({
+        tone: 'success',
+        message: `${target.code} profile updated. Change recorded in the audit trail.`,
+      })
+    } finally {
+      saveLockRef.current = false
+    }
   }
 
   const openPush = (employee: EmployeeRecord) => {
@@ -179,32 +358,100 @@ export function EmployeesPage() {
     modalities: TemplateKind[],
     reason: string,
   ) => {
-    if (!pushTarget || !user) return
+    if (pushLockRef.current) {
+      setToast({
+        tone: 'warning',
+        message: 'A template push is already being queued. Please wait.',
+      })
+      return
+    }
+    if (!pushTarget || !user) {
+      setToast({
+        tone: 'warning',
+        message: 'Select an employee and sign in before pushing templates.',
+      })
+      return
+    }
+    const cleanModalities: TemplateKind[] = Array.isArray(modalities)
+      ? Array.from(
+          new Set(
+            modalities.filter(
+              (kind): kind is TemplateKind =>
+                typeof kind === 'string' &&
+                kind.length > 0 &&
+                kind.length <= 32 &&
+                !CONTROL_CHAR.test(kind),
+            ),
+          ),
+        )
+      : []
+    if (cleanModalities.length === 0) {
+      setToast({
+        tone: 'warning',
+        message: 'Select at least one biometric modality to push.',
+      })
+      return
+    }
+    const cleanReason =
+      typeof reason === 'string'
+        ? reason.replace(CONTROL_CHAR_GLOBAL, ' ').trim()
+        : ''
+    if (!cleanReason) {
+      setToast({
+        tone: 'warning',
+        message: 'A reason is required before queueing a template push.',
+      })
+      return
+    }
+    if (cleanReason.length > MAX_PUSH_REASON_LENGTH) {
+      setToast({
+        tone: 'warning',
+        message: `The reason must be ${MAX_PUSH_REASON_LENGTH} characters or fewer.`,
+      })
+      return
+    }
+    const displayName =
+      typeof user.displayName === 'string' ? user.displayName.trim() : ''
+    const operatorId =
+      typeof user.operatorId === 'string' ? user.operatorId.trim() : ''
+    if (!displayName || !operatorId) {
+      setToast({
+        tone: 'warning',
+        message: 'Your operator details are incomplete. Sign in again to push.',
+      })
+      return
+    }
+
     const target = pushTarget
-    const actor = `${user.displayName} (${user.operatorId})`
-    const labels = modalities
+    const actor = `${displayName} (${operatorId})`
+    const labels = cleanModalities
       .map((kind) => (kind === 'face' ? 'Face' : 'Fingerprint'))
       .join(' + ')
     const affected = target.terminalSync.filter((row) =>
-      modalities.includes(row.kind),
+      cleanModalities.includes(row.kind),
     ).length
 
-    setEmployees((current) =>
-      current.map((employee) =>
-        employee.id === target.id
-          ? queueTemplatePush(employee, {
-              modalities,
-              reason,
-              requestedBy: actor,
-            })
-          : employee,
-      ),
-    )
-    setPushTargetId(null)
-    setToast({
-      tone: 'success',
-      message: `${labels} template push queued for ${target.code}. ${affected} terminals will publish on the next heartbeat.`,
-    })
+    pushLockRef.current = true
+    try {
+      setEmployees((current) =>
+        current.map((employee) =>
+          employee.id === target.id
+            ? queueTemplatePush(employee, {
+                modalities: cleanModalities,
+                reason: cleanReason,
+                requestedBy: actor,
+              })
+            : employee,
+        ),
+      )
+      setPushTargetId(null)
+      setToast({
+        tone: 'success',
+        message: `${labels} template push queued for ${target.code}. ${affected} terminals will publish on the next heartbeat.`,
+      })
+    } finally {
+      pushLockRef.current = false
+    }
   }
 
   const ToastIcon =

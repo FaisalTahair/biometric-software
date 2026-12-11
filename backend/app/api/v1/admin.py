@@ -20,6 +20,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
@@ -34,11 +35,17 @@ from app.core.enums import (
     AuditOutcome,
     BackupKind,
     RestoreStatus,
+    RoleSlug,
     RolloutState,
     RolloutTaskState,
     UserStatus,
 )
-from app.core.exceptions import ConflictError, NotFoundError, ValidationError
+from app.core.exceptions import (
+    AppValidationError,
+    ConflictError,
+    NotFoundError,
+    ServiceUnavailableError,
+)
 from app.core.paths import safe_artifact_path
 from app.core.rbac import role_label
 from app.core.security import hash_password, utcnow
@@ -94,6 +101,33 @@ def _now() -> datetime:
     return as_utc(utcnow())
 
 
+def _identifier(value: str, label: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise AppValidationError(f"{label} is required.")
+    return cleaned
+
+
+def _commit(db: Session) -> None:
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError("The change conflicts with existing data; retry.") from exc
+
+
+def _enum_filter(value: str | None, enum_cls: Any, label: str) -> Any:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned or cleaned.lower() == "all":
+        return None
+    try:
+        return enum_cls(cleaned)
+    except ValueError as exc:
+        raise AppValidationError(f"Invalid {label}: {value!r}") from exc
+
+
 def _actor_label(user: ConsoleUser) -> str:
     return f"{user.display_name} ({user.operator_id})"
 
@@ -108,6 +142,7 @@ def _result(record: Any, entry: AuditLog, message: str) -> dict[str, Any]:
 
 
 def _load_user(db: Session, reference: str) -> ConsoleUser:
+    reference = _identifier(reference, "Console user id, username or operator id")
     user = db.scalars(
         select(ConsoleUser).where(
             or_(
@@ -146,9 +181,7 @@ def _audit_conditions(params: AuditLogQuery) -> list[Any]:
     if params.to_date is not None:
         conditions.append(
             AuditLog.timestamp_utc
-            < datetime.combine(
-                params.to_date + timedelta(days=1), datetime.min.time(), timezone.utc
-            )
+            <= datetime.combine(params.to_date, datetime.max.time(), timezone.utc)
         )
     if params.query:
         needle = f"%{params.query.strip().lower()}%"
@@ -211,6 +244,8 @@ def list_users(
 ) -> dict[str, Any]:
     stmt = select(ConsoleUser)
     count_stmt = select(func.count()).select_from(ConsoleUser)
+    role = _enum_filter(params.role, RoleSlug, "role")
+    status = _enum_filter(params.status, UserStatus, "status")
     if params.query:
         needle = f"%{params.query.strip().lower()}%"
         clause = or_(
@@ -221,12 +256,12 @@ def list_users(
         )
         stmt = stmt.where(clause)
         count_stmt = count_stmt.where(clause)
-    if params.role and params.role.lower() != "all":
-        stmt = stmt.where(ConsoleUser.role_id == params.role)
-        count_stmt = count_stmt.where(ConsoleUser.role_id == params.role)
-    if params.status and params.status.lower() != "all":
-        stmt = stmt.where(ConsoleUser.status == params.status)
-        count_stmt = count_stmt.where(ConsoleUser.status == params.status)
+    if role is not None:
+        stmt = stmt.where(ConsoleUser.role_id == role.value)
+        count_stmt = count_stmt.where(ConsoleUser.role_id == role.value)
+    if status is not None:
+        stmt = stmt.where(ConsoleUser.status == status)
+        count_stmt = count_stmt.where(ConsoleUser.status == status)
 
     total = int(db.scalar(count_stmt) or 0)
     page = resolve_page(params.page, params.page_size, total)
@@ -249,7 +284,7 @@ def create_user(
 ) -> dict[str, Any]:
     role = db.get(Role, payload.role.value)
     if role is None:
-        raise ValidationError(f"Unknown role: {payload.role.value!r}")
+        raise AppValidationError(f"Unknown role: {payload.role.value!r}")
     existing = db.scalars(
         select(ConsoleUser).where(
             or_(
@@ -278,7 +313,13 @@ def create_user(
         password_changed_at=now,
     )
     db.add(user)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError(
+            "A console user with that username, email or operator id already exists."
+        ) from exc
     entry = append_user_audit(
         db,
         context.user,
@@ -289,7 +330,13 @@ def create_user(
         reason=payload.audit_reason,
         source_ip=client_ip(request),
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError(
+            "A console user with that username, email or operator id already exists."
+        ) from exc
     db.refresh(user)
     return _result(
         serialize_console_user(user),
@@ -309,7 +356,7 @@ def update_user_role(
     user = _load_user(db, user_id)
     role = db.get(Role, payload.role.value)
     if role is None:
-        raise ValidationError(f"Unknown role: {payload.role.value!r}")
+        raise AppValidationError(f"Unknown role: {payload.role.value!r}")
     previous = role_label(user.role_id)
     user.role_id = payload.role.value
     user.role_assigned_at = _now()
@@ -325,7 +372,7 @@ def update_user_role(
         reason=payload.audit_reason,
         source_ip=client_ip(request),
     )
-    db.commit()
+    _commit(db)
     db.refresh(user)
     return _result(
         serialize_console_user(user),
@@ -353,7 +400,7 @@ def toggle_user_status(
             else UserStatus.ACTIVE
         )
     if user.id == context.user.id and target == UserStatus.DISABLED:
-        raise ValidationError("You cannot disable your own console account.")
+        raise AppValidationError("You cannot disable your own console account.")
     user.status = target
     if target == UserStatus.DISABLED:
         user.disabled_at = _now()
@@ -372,7 +419,7 @@ def toggle_user_status(
         reason=payload.audit_reason,
         source_ip=client_ip(request),
     )
-    db.commit()
+    _commit(db)
     db.refresh(user)
     state = "enabled" if target == UserStatus.ACTIVE else "disabled"
     return _result(
@@ -510,7 +557,9 @@ def _create_compliance_export(
     reason: str,
 ) -> dict[str, Any]:
     if fmt not in {"csv", "json", "pdf"}:
-        raise ValidationError("Compliance export format must be csv, json or pdf.")
+        raise AppValidationError("Compliance export format must be csv, json or pdf.")
+    if from_date is not None and to_date is not None and from_date > to_date:
+        raise AppValidationError("fromDate must be on or before toDate.")
     conditions: list[Any] = []
     if module and module.lower() != "all":
         conditions.append(AuditLog.module == module)
@@ -522,9 +571,7 @@ def _create_compliance_export(
     if to_date is not None:
         conditions.append(
             AuditLog.timestamp_utc
-            < datetime.combine(
-                to_date + timedelta(days=1), datetime.min.time(), timezone.utc
-            )
+            <= datetime.combine(to_date, datetime.max.time(), timezone.utc)
         )
     stmt = select(AuditLog).order_by(AuditLog.timestamp_utc.asc())
     if conditions:
@@ -537,9 +584,14 @@ def _create_compliance_export(
     file_name = f"audit_{fmt}_{now:%Y%m%d}_{count + 1:03d}.{fmt}"
     content = _build_audit_export(rows, fmt, file_name)
     target = settings.exports_dir / "compliance"
-    target.mkdir(parents=True, exist_ok=True)
-    path = safe_artifact_path(target, file_name)
-    path.write_bytes(content)
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        path = safe_artifact_path(target, file_name)
+        path.write_bytes(content)
+    except OSError as exc:
+        raise ServiceUnavailableError(
+            "Compliance export storage is unavailable right now; try again shortly."
+        ) from exc
 
     scope_summary = (
         f"{(from_date or 'earliest'):%d %b %Y}" if from_date else "earliest"
@@ -575,7 +627,11 @@ def _create_compliance_export(
     )
     record.audit_ref = entry.audit_ref
     db.add(record)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError(f"Compliance export {export_id} already exists; retry.") from exc
     db.refresh(record)
     return _result(
         serialize_compliance_export(record),
@@ -647,10 +703,14 @@ def download_compliance_export(
     context: AuthContext = Depends(_export),
     db: Session = Depends(get_db),
 ) -> FileResponse:
+    export_id = _identifier(export_id, "Compliance export id")
     record = db.get(ComplianceExport, export_id)
     if record is None:
         raise NotFoundError(f"Compliance export {export_id!r} was not found.")
-    path = safe_artifact_path(settings.exports_dir / "compliance", record.file_name)
+    try:
+        path = safe_artifact_path(settings.exports_dir / "compliance", record.file_name)
+    except ValueError as exc:
+        raise NotFoundError("The sealed compliance record is invalid.") from exc
     if not path.exists():
         raise NotFoundError(
             "The sealed compliance file is not present on this node. Regenerate the export."
@@ -665,7 +725,7 @@ def download_compliance_export(
         reason="Sealed compliance export downloaded.",
         source_ip=client_ip(request),
     )
-    db.commit()
+    _commit(db)
     media = {"csv": "text/csv", "json": "application/json", "pdf": "application/pdf"}
     return FileResponse(
         path, media_type=media.get(record.format, "application/octet-stream"),
@@ -718,6 +778,7 @@ def release_rollout(
     context: AuthContext = Depends(_manage),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    package_id = _identifier(package_id, "Release package id")
     package = db.get(UpdatePackage, package_id)
     if package is None:
         raise NotFoundError(f"Release package {package_id!r} was not found.")
@@ -726,8 +787,11 @@ def release_rollout(
 
     if action == "stage":
         target = (payload.target or package.staging_target or "").strip()
-        if target:
-            package.staging_target = target
+        if not target:
+            raise AppValidationError(
+                "A staging target is required to stage this release."
+            )
+        package.staging_target = target
         package.state = RolloutState.QUEUED
         package.progress_pct = 5
         package.staged_at = now
@@ -753,7 +817,7 @@ def release_rollout(
                 reason=payload.audit_reason,
                 source_ip=client_ip(request),
             )
-            db.commit()
+            _commit(db)
             return _result(
                 serialize_release(package),
                 entry,
@@ -793,7 +857,7 @@ def release_rollout(
         source_ip=client_ip(request),
     )
     package.audit_ref = entry.audit_ref
-    db.commit()
+    _commit(db)
     db.refresh(package)
     return _result(serialize_release(package), entry, message)
 
@@ -854,7 +918,12 @@ def create_backup(
             "Raw punch photo archive",
         ],
     }
-    _path, size, sha256 = _write_backup_file(file_name, manifest)
+    try:
+        _path, size, sha256 = _write_backup_file(file_name, manifest)
+    except (OSError, ValueError, tarfile.TarError) as exc:
+        raise ServiceUnavailableError(
+            "Backup storage is unavailable right now; try again shortly."
+        ) from exc
     record = BackupSnapshot(
         id=backup_id,
         file_name=f"var_data/backups/snapshots/{file_name}",
@@ -884,7 +953,11 @@ def create_backup(
     )
     record.audit_ref = entry.audit_ref
     db.add(record)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError(f"Backup snapshot {backup_id} already exists; retry.") from exc
     db.refresh(record)
     return _result(
         serialize_backup(record),
@@ -901,6 +974,7 @@ def restore_check(
     context: AuthContext = Depends(_manage),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    backup_id = _identifier(backup_id, "Backup snapshot id")
     record = db.get(BackupSnapshot, backup_id)
     if record is None:
         raise NotFoundError(f"Backup snapshot {backup_id!r} was not found.")
@@ -923,7 +997,7 @@ def restore_check(
         source_ip=client_ip(request),
     )
     record.audit_ref = entry.audit_ref
-    db.commit()
+    _commit(db)
     db.refresh(record)
     return _result(
         serialize_backup(record),
@@ -958,6 +1032,7 @@ def update_retention(
 ) -> dict[str, Any]:
     from app.db.models import RetentionPolicy
 
+    policy_id = _identifier(policy_id, "Retention policy id")
     record = db.get(RetentionPolicy, policy_id)
     if record is None:
         raise NotFoundError(f"Retention policy {policy_id!r} was not found.")
@@ -981,7 +1056,7 @@ def update_retention(
         record.size_label = payload.size_label
         changes.append("size label")
     if not changes:
-        raise ValidationError("No retention fields were supplied to update.")
+        raise AppValidationError("No retention fields were supplied to update.")
     entry = append_user_audit(
         db,
         context.user,
@@ -992,7 +1067,7 @@ def update_retention(
         reason=payload.audit_reason or "Retention policy reviewed.",
         source_ip=client_ip(request),
     )
-    db.commit()
+    _commit(db)
     db.refresh(record)
     return _result(
         serialize_retention(record),

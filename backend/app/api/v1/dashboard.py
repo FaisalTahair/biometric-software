@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
@@ -20,7 +20,7 @@ from app.core.enums import (
     ShiftCode,
     UnmappedResolutionAction,
 )
-from app.core.exceptions import ValidationError
+from app.core.exceptions import AppValidationError
 from app.core.security import utcnow
 from app.db.models import (
     AttendanceLog,
@@ -54,7 +54,7 @@ def _enum_filter(value: str | None, enum_cls: Any, label: str) -> Any:
     try:
         return enum_cls(cleaned)
     except ValueError as exc:
-        raise ValidationError(f"Invalid {label}: {value!r}") from exc
+        raise AppValidationError(f"Invalid {label}: {value!r}") from exc
 
 
 def _late_count(db: Session, business_date: date) -> int:
@@ -87,6 +87,10 @@ def summary(
     latest_date = db.scalar(select(func.max(AttendanceLog.business_date)))
     if latest_date is None:
         latest_date = date.today()
+    elif isinstance(latest_date, datetime):
+        latest_date = latest_date.date()
+    elif not isinstance(latest_date, date):
+        raise AppValidationError("Attendance ledger has an invalid business date.")
     as_of = (
         db.scalar(
             select(func.max(AttendanceLog.occurred_at_utc)).where(
@@ -164,7 +168,7 @@ def summary(
     if status_filter in {"", "all"}:
         status_filter = ""
     elif status_filter not in _VERIFICATION_FILTERS:
-        raise ValidationError(
+        raise AppValidationError(
             f"Invalid verification status: {params.status!r}"
         )
 

@@ -10,7 +10,7 @@ import {
   UserCog,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import {
   ADMIN_AS_OF_UTC,
@@ -18,7 +18,6 @@ import {
   createBackupSnapshot,
   createComplianceExport,
   DEFAULT_AUDIT_FILTERS,
-  downloadComplianceExport,
   fetchAdminDataset,
   filterAuditLogs,
   getReleaseSummary,
@@ -81,6 +80,12 @@ const TABS: readonly {
   { id: 'backups', label: 'Backups & Retention', icon: DatabaseBackup },
 ]
 
+/** toApiError().message is usually useful but can be blank, so never show an empty toast. */
+function apiErrorText(error: unknown, fallback: string): string {
+  const message = toApiError(error).message?.trim()
+  return message || fallback
+}
+
 function ToastIcon({
   tone,
   className,
@@ -117,6 +122,9 @@ export function AdminPage() {
   const [busyUserId, setBusyUserId] = useState<string | null>(null)
   const [busyReleaseId, setBusyReleaseId] = useState<string | null>(null)
   const [busyBackupId, setBusyBackupId] = useState<string | null>(null)
+  const [busyCompliance, setBusyCompliance] = useState(false)
+  /** Synchronous duplicate-submit latch; state flags lag behind rapid double clicks. */
+  const inFlightRef = useRef(false)
 
   const [userAction, setUserAction] = useState<UserActionState | null>(null)
   const [releaseAction, setReleaseAction] =
@@ -141,9 +149,14 @@ export function AdminPage() {
         setBackups(dataset.backups)
         setLoading(false)
       })
-      .catch(() => {
+      .catch((error) => {
         if (cancelled) return
-        setLoadError('The admin dataset could not be loaded from the LAN API.')
+        setLoadError(
+          apiErrorText(
+            error,
+            'The admin dataset could not be loaded. Check the LAN connection and retry.',
+          ),
+        )
         setLoading(false)
       })
 
@@ -180,7 +193,17 @@ export function AdminPage() {
 
   const updateFilters = (patch: Partial<AuditFilters>) => {
     setFilters((current) => {
-      const next = { ...current, ...patch }
+      const merged = { ...current, ...patch }
+      // Whitespace-only text filters behave like an empty filter.
+      const normalize = (value: string) => (value.trim() === '' ? '' : value)
+      const next: AuditFilters = {
+        query: normalize(merged.query),
+        module: merged.module,
+        role: merged.role,
+        outcome: merged.outcome,
+        fromDate: normalize(merged.fromDate),
+        toDate: normalize(merged.toDate),
+      }
       if (next.fromDate > next.toDate) {
         if (patch.fromDate) next.toDate = patch.fromDate
         else if (patch.toDate) next.fromDate = patch.toDate
@@ -200,9 +223,33 @@ export function AdminPage() {
     role?: Role
     reason: string
   }) => {
-    if (!userAction) return
+    if (!userAction || busyUserId || inFlightRef.current) return
+    const trimmedReason = reason.trim()
+    if (!trimmedReason) {
+      setToast({ tone: 'warning', message: 'A reason is required.' })
+      return
+    }
+    if (userAction.mode === 'role' && !role) {
+      setToast({ tone: 'warning', message: 'Select a role before saving.' })
+      return
+    }
+    const nextStatus =
+      userAction.user.status === 'active' ? 'disabled' : 'active'
+    if (
+      userAction.mode === 'status' &&
+      nextStatus === 'disabled' &&
+      isLastActiveSuperAdmin(users, userAction.user)
+    ) {
+      setToast({
+        tone: 'warning',
+        message:
+          'This is the last active Super Admin. Assign another administrator before disabling this account.',
+      })
+      return
+    }
+    inFlightRef.current = true
     setBusyUserId(userAction.user.id)
-    const input = { reason, actor, atUtc: ADMIN_AS_OF_UTC }
+    const input = { reason: trimmedReason, actor, atUtc: ADMIN_AS_OF_UTC }
 
     try {
       if (userAction.mode === 'role' && role) {
@@ -215,19 +262,6 @@ export function AdminPage() {
         prependAudit(result.auditEntry)
         setToast({ tone: 'success', message: result.message })
       } else if (userAction.mode === 'status') {
-        const nextStatus =
-          userAction.user.status === 'active' ? 'disabled' : 'active'
-        if (
-          nextStatus === 'disabled' &&
-          isLastActiveSuperAdmin(users, userAction.user)
-        ) {
-          setToast({
-            tone: 'warning',
-            message:
-              'This is the last active Super Admin. Assign another administrator before disabling this account.',
-          })
-          return
-        }
         const result = await setUserStatus(userAction.user, nextStatus, input)
         setUsers((current) =>
           current.map((candidate) =>
@@ -238,8 +272,12 @@ export function AdminPage() {
         setToast({ tone: 'success', message: result.message })
       }
     } catch (error) {
-      setToast({ tone: 'warning', message: toApiError(error).message })
+      setToast({
+        tone: 'warning',
+        message: apiErrorText(error, 'The user change could not be saved. Retry.'),
+      })
     } finally {
+      inFlightRef.current = false
       setBusyUserId(null)
       setUserAction(null)
     }
@@ -252,10 +290,25 @@ export function AdminPage() {
     format: ComplianceExportFormat
     reason: string
   }) => {
+    if (busyCompliance || inFlightRef.current) return
+    const trimmedReason = reason.trim()
+    if (!trimmedReason) {
+      setToast({ tone: 'warning', message: 'A reason is required.' })
+      return
+    }
+    if (filteredAudit.length === 0) {
+      setToast({
+        tone: 'warning',
+        message: 'No audit entries match the current filters, so there is nothing to export.',
+      })
+      return
+    }
+    inFlightRef.current = true
+    setBusyCompliance(true)
     try {
       const result = await createComplianceExport(filteredAudit, filters, {
         format,
-        reason,
+        reason: trimmedReason,
         actor,
         atUtc: ADMIN_AS_OF_UTC,
       })
@@ -263,8 +316,16 @@ export function AdminPage() {
       prependAudit(result.auditEntry)
       setToast({ tone: 'success', message: result.message })
     } catch (error) {
-      setToast({ tone: 'warning', message: toApiError(error).message })
+      setToast({
+        tone: 'warning',
+        message: apiErrorText(
+          error,
+          'The compliance export could not be generated. Retry.',
+        ),
+      })
     } finally {
+      inFlightRef.current = false
+      setBusyCompliance(false)
       setComplianceModalOpen(false)
     }
   }
@@ -303,8 +364,39 @@ export function AdminPage() {
   }
 
   const handleReleaseConfirm = async (reason: string) => {
-    if (!releaseAction) return
-    const input = { reason, actor, atUtc: ADMIN_AS_OF_UTC }
+    if (!releaseAction || busyReleaseId || inFlightRef.current) return
+    const trimmedReason = reason.trim()
+    if (!trimmedReason) {
+      setToast({ tone: 'warning', message: 'A reason is required.' })
+      return
+    }
+    if (trimmedReason.length < 10) {
+      setToast({
+        tone: 'warning',
+        message:
+          'Record at least 10 characters for the change window or approval reference.',
+      })
+      return
+    }
+    const releaseState = releaseAction.release.state
+    const stateAllowsAction =
+      releaseAction.kind === 'stage'
+        ? releaseState === 'available'
+        : releaseAction.kind === 'advance'
+          ? releaseState === 'queued' ||
+            releaseState === 'downloading' ||
+            releaseState === 'verifying'
+          : releaseState === 'installed'
+    if (!stateAllowsAction) {
+      setToast({
+        tone: 'warning',
+        message:
+          'This release is no longer in a state that allows that action. Refresh and review its current state.',
+      })
+      return
+    }
+    inFlightRef.current = true
+    const input = { reason: trimmedReason, actor, atUtc: ADMIN_AS_OF_UTC }
     setBusyReleaseId(releaseAction.release.id)
     try {
       const result =
@@ -324,19 +416,40 @@ export function AdminPage() {
         message: result.message,
       })
     } catch (error) {
-      setToast({ tone: 'warning', message: toApiError(error).message })
+      setToast({
+        tone: 'warning',
+        message: apiErrorText(
+          error,
+          'The release action could not be completed. Retry.',
+        ),
+      })
     } finally {
+      inFlightRef.current = false
       setBusyReleaseId(null)
       setReleaseAction(null)
     }
   }
 
   const handleBackupConfirm = async (reason: string) => {
-    if (!backupAction) return
-    const input = { reason, actor, atUtc: ADMIN_AS_OF_UTC }
-    if (backupAction.kind !== 'create') {
-      setBusyBackupId(backupAction.backup.id)
+    if (!backupAction || busyBackupId || inFlightRef.current) return
+    const trimmedReason = reason.trim()
+    if (!trimmedReason) {
+      setToast({ tone: 'warning', message: 'A reason is required.' })
+      return
     }
+    if (trimmedReason.length < 10) {
+      setToast({
+        tone: 'warning',
+        message:
+          'Record at least 10 characters for the maintenance window or compliance reference.',
+      })
+      return
+    }
+    inFlightRef.current = true
+    const input = { reason: trimmedReason, actor, atUtc: ADMIN_AS_OF_UTC }
+    setBusyBackupId(
+      backupAction.kind === 'create' ? 'create' : backupAction.backup.id,
+    )
     try {
       if (backupAction.kind === 'create') {
         const result = await createBackupSnapshot(input)
@@ -354,8 +467,15 @@ export function AdminPage() {
         setToast({ tone: 'success', message: result.message })
       }
     } catch (error) {
-      setToast({ tone: 'warning', message: toApiError(error).message })
+      setToast({
+        tone: 'warning',
+        message: apiErrorText(
+          error,
+          'The backup action could not be completed. Retry.',
+        ),
+      })
     } finally {
+      inFlightRef.current = false
       setBusyBackupId(null)
       setBackupAction(null)
     }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Generator
 
 from sqlalchemy import create_engine, event
@@ -36,10 +37,16 @@ def _build_engine() -> Engine:
         def _sqlite_pragmas(dbapi_connection, _connection_record) -> None:  # type: ignore[no-untyped-def]
             cursor = dbapi_connection.cursor()
             try:
-                cursor.execute("PRAGMA foreign_keys=ON")
-                cursor.execute("PRAGMA journal_mode=WAL")
-                cursor.execute("PRAGMA synchronous=NORMAL")
+                # busy_timeout first so later pragmas wait on locks instead of failing fast
                 cursor.execute(f"PRAGMA busy_timeout={settings.sqlite_busy_timeout_ms}")
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.execute("PRAGMA synchronous=NORMAL")
+                try:
+                    current = cursor.execute("PRAGMA journal_mode").fetchone()
+                    if not current or str(current[0]).lower() != "wal":
+                        cursor.execute("PRAGMA journal_mode=WAL")
+                except sqlite3.OperationalError:
+                    pass  # locked database: keep the current journal mode rather than aborting
             finally:
                 cursor.close()
 
